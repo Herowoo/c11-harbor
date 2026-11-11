@@ -22,7 +22,12 @@ async function api(path, method = 'GET', payload) {
 }
 const message = (id, content) => { $(id).textContent = content || ''; };
 const mileageDetail = row => row ? `${row.day}${row.provisional ? '（进行中）' : ''} · 当日 ${fmt(row.distanceKm, ' km')} · 日末总里程 ${fmt(row.odometerEndKm, ' km')}${row.odometerQuality === 'inferred' ? '（按前日推断）' : ''}` : '';
-function renderMileage(monthRows, recentRows) {
+const chargeClock = value => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+const chargeDetail = event => {
+  const duration = Math.max(0, Math.round((event.endedAt - event.startedAt) / 60000));
+  return `${event.type || '充电'} · ${chargeClock(event.startedAt)}—${event.ongoing ? '仍在充电（最近观测 ' : ''}${chargeClock(event.endedAt)}${event.ongoing ? '）' : ''} · 观测时长约 ${Math.floor(duration / 60)} 小时 ${duration % 60} 分钟 · ${event.energyKwh === null ? '充电度数无法可靠估算' : `观测区间约 ${event.energyKwh} 度`}${event.startSoc !== null && event.endSoc !== null ? ` · 电量 ${event.startSoc}%→${event.endSoc}%` : ''}`;
+};
+function renderMileage(monthRows, recentRows, chargeEvents = []) {
   const calendar = mileageView === 'calendar';
   $('calendarView').hidden = !calendar; $('chartView').hidden = calendar;
   $('calendarTab').setAttribute('aria-pressed', String(calendar));
@@ -32,24 +37,33 @@ function renderMileage(monthRows, recentRows) {
   const monthTotal = Math.round(monthRows.reduce((sum, row) => sum + row.distanceKm, 0) * 10) / 10;
   $('monthSummary').textContent = monthRows.length ? `已记录 ${monthRows.length} 天 · 合计 ${monthTotal} km` : '本月暂无里程记录';
   const cells = calendarDays(mileageMonth, monthRows);
-  if (!mileageSelection || !cells.some(cell => cell?.day === mileageSelection && cell.row)) {
-    mileageSelection = cells.find(cell => cell?.isToday && cell.row)?.day || [...cells].reverse().find(cell => cell?.row)?.day || null;
+  const eventsFor = day => chargeEvents.filter(event => event.day === day);
+  if (!mileageSelection || !cells.some(cell => cell?.day === mileageSelection && (cell.row || eventsFor(cell.day).length))) {
+    mileageSelection = cells.find(cell => cell?.isToday && (cell.row || eventsFor(cell.day).length))?.day || [...cells].reverse().find(cell => cell?.row || eventsFor(cell?.day).length)?.day || null;
   }
   $('calendarGrid').replaceChildren(...cells.map(cell => {
     if (!cell) { const gap = document.createElement('span'); gap.className = 'calendar-gap'; return gap; }
     const button = document.createElement('button'); button.type = 'button'; button.className = 'calendar-cell';
     button.classList.toggle('has-data', Boolean(cell.row)); button.classList.toggle('today', cell.isToday);
-    button.setAttribute('aria-label', cell.row ? mileageDetail(cell.row) : `${cell.day} · ${cell.isFuture ? '尚未到来' : '无记录'}`);
+    const events = eventsFor(cell.day);
+    button.setAttribute('aria-label', `${cell.row ? mileageDetail(cell.row) : `${cell.day} · ${cell.isFuture ? '尚未到来' : '无里程记录'}`}${events.length ? ` · ${events.length} 次充电` : ''}`);
     button.setAttribute('aria-pressed', String(cell.day === mileageSelection));
     const number = document.createElement('span'); number.textContent = String(cell.number);
     const distance = document.createElement('b'); distance.textContent = cell.row ? `${cell.row.distanceKm} km` : cell.isFuture ? '' : '—';
     button.append(number, distance);
-    if (cell.row) button.addEventListener('click', () => { mileageSelection = cell.day; renderMileage(monthRows, recentRows); });
+    if (events.length) { const bolt = document.createElement('span'); bolt.className = 'charge-bolt'; bolt.textContent = events.length > 1 ? `⚡${events.length}` : '⚡'; button.append(bolt); }
+    if (cell.row || events.length) button.addEventListener('click', () => { mileageSelection = cell.day; renderMileage(monthRows, recentRows, chargeEvents); });
     else button.disabled = true;
     return button;
   }));
-  $('mileageDetail').textContent = mileageSelection ? mileageDetail(monthRows.find(row => row.day === mileageSelection))
-    : '本月尚无记录；NAS 只可回填官方提供的近 7 日，后续日期会持续保存。';
+  const detail = $('mileageDetail'); detail.replaceChildren();
+  const mileageLine = document.createElement('div');
+  mileageLine.textContent = mileageSelection ? mileageDetail(monthRows.find(row => row.day === mileageSelection)) || `${mileageSelection} · 无里程记录`
+    : '本月尚无记录；NAS 只可回填官方提供的近 7 日，充电事件从本次更新后开始记录。';
+  detail.append(mileageLine);
+  if (mileageSelection) for (const event of eventsFor(mileageSelection)) {
+    const line = document.createElement('div'); line.className = 'charge-detail'; line.textContent = `⚡ ${chargeDetail(event)}`; detail.append(line);
+  }
   const seven = recentSevenDays(recentRows);
   $('sevenDayChart').setAttribute('aria-label', seven.map(item => `${item.day} ${item.row ? `${item.row.distanceKm} km` : '无记录'}`).join('；'));
   const max = Math.max(1, ...seven.map(day => day.row?.distanceKm || 0));
@@ -71,13 +85,14 @@ function renderMileage(monthRows, recentRows) {
 }
 async function loadMileage() {
   const requestedMonth = mileageMonth;
-  const [recent, month] = await Promise.all([
-    api('/api/daily-mileage'), api(`/api/daily-mileage?month=${encodeURIComponent(requestedMonth)}`)
+  const [recent, month, charges] = await Promise.all([
+    api('/api/daily-mileage'), api(`/api/daily-mileage?month=${encodeURIComponent(requestedMonth)}`),
+    api(`/api/charge-events?month=${encodeURIComponent(requestedMonth)}`)
   ]);
   if (requestedMonth !== mileageMonth) return;
   $('mileageSync').textContent = recent.error ? `同步需检查：${recent.error} · 上次成功 ${date(recent.lastSuccessAt)}`
     : recent.syncing ? '正在同步官方里程…' : `最近同步成功 ${date(recent.lastSuccessAt)}`;
-  renderMileage(month.days, recent.days);
+  renderMileage(month.days, recent.days, charges.events);
 }
 async function load() {
   try {

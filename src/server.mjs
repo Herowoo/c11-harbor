@@ -209,6 +209,11 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { address: await addressFor(current?.position), sourceTime: current?.sourceTime || null });
       }
       if (path === '/api/trips' && req.method === 'GET') return json(res, 200, { trips: data.trips(), days: data.days() });
+      if (path === '/api/charge-events' && req.method === 'GET') {
+        const month = requestUrl.searchParams.get('month');
+        if (!month || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(month)) throw new ProtocolError('月份格式应为 YYYY-MM（2000–2099）');
+        return json(res, 200, { events: data.chargeEventsMonth(month) });
+      }
       if (path === '/api/daily-mileage' && req.method === 'GET') {
         const month = requestUrl.searchParams.get('month');
         if (month && !/^20\d{2}-(0[1-9]|1[0-2])$/.test(month)) throw new ProtocolError('月份格式应为 YYYY-MM（2000–2099）');

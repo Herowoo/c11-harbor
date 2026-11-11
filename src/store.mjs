@@ -77,6 +77,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS daily_mileage (
         day TEXT PRIMARY KEY, distance_km REAL NOT NULL, odometer_end_km REAL,
         odometer_quality TEXT NOT NULL, provisional INTEGER NOT NULL, fetched_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS charge_events (
+        id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL,
+        energy_kwh REAL, energy_complete INTEGER NOT NULL, start_soc REAL, end_soc REAL,
+        charge_type TEXT, ongoing INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS ix_charge_events_started ON charge_events(started_at);
     `);
     // Additive migration retains existing samples, trips, encrypted credentials and vault key.
     const columns = new Set(this.db.prepare('PRAGMA table_info(samples)').all().map(column => column.name));
@@ -129,6 +134,7 @@ export class Store {
     if (last && sample.sourceTime === last.sourceTime) {
       this.set('latestSnapshot', JSON.stringify(sample));
       this.detectTrip(sample);
+      this.detectCharge(sample);
       return false;
     }
     if (last && sample.sourceTime < last.sourceTime) return false;
@@ -140,7 +146,61 @@ export class Store {
       sample.interiorTemperature ?? null, JSON.stringify(sample.tires ?? []), JSON.stringify(sample.charging ?? null));
     this.db.prepare('DELETE FROM config WHERE key=?').run('latestSnapshot');
     this.detectTrip(sample);
+    this.detectCharge(sample);
     return true;
+  }
+  detectCharge(sample) {
+    // Charge records are observations, not a vehicle-provided charging history.
+    if (sample.stale || ![0, 1, 2, 3, 4, 6].includes(sample.charging?.state)) return;
+    const at = sample.sourceTime;
+    let active = JSON.parse(this.setting('activeCharge', 'null'));
+    if (active && at <= active.lastAt) return;
+    const charging = sample.charging.state === 1;
+    if (active && at - active.lastAt > 15 * 60_000) {
+      this.saveChargeEvent(active, true);
+      active = null;
+    }
+    if (!active && charging) {
+      active = { startedAt: at, lastAt: at, startSoc: sample.soc, endSoc: sample.soc,
+        type: sample.charging.type, lastPower: sample.charging.powerKw, energy: 0,
+        coveredMs: 0, missingPower: sample.charging.powerKw === null };
+    } else if (active && charging) {
+      const delta = at - active.lastAt;
+      if (active.lastPower !== null && sample.charging.powerKw !== null) {
+        active.energy += (active.lastPower + sample.charging.powerKw) / 2 * delta / 3_600_000;
+        active.coveredMs += delta;
+      } else active.missingPower = true;
+      active.lastAt = at;
+      active.lastPower = sample.charging.powerKw;
+      active.endSoc = sample.soc;
+      active.type ||= sample.charging.type;
+    } else if (active && [0, 2].includes(sample.charging.state)) {
+      active.endSoc = sample.soc;
+      this.saveChargeEvent(active, false);
+      active = null;
+    }
+    this.set('activeCharge', JSON.stringify(active));
+  }
+  saveChargeEvent(active, incomplete) {
+    this.db.prepare(`INSERT INTO charge_events(started_at,ended_at,energy_kwh,energy_complete,start_soc,end_soc,charge_type,ongoing)
+      VALUES(?,?,?,?,?,?,?,0)`).run(active.startedAt, active.lastAt,
+      !incomplete && !active.missingPower && active.coveredMs > 0 ? Math.round(active.energy * 10) / 10 : null,
+      Number(!incomplete && !active.missingPower && active.coveredMs > 0),
+      active.startSoc, active.endSoc, active.type);
+  }
+  chargeEventsMonth(month) {
+    const start = Date.parse(`${month}-01T00:00:00+08:00`);
+    const next = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)), 1));
+    const end = Date.parse(`${next.toISOString().slice(0, 7)}-01T00:00:00+08:00`);
+    const rows = this.db.prepare(`SELECT id,started_at AS startedAt,ended_at AS endedAt,
+      energy_kwh AS energyKwh,start_soc AS startSoc,end_soc AS endSoc,charge_type AS type,
+      ongoing FROM charge_events WHERE started_at >= ? AND started_at < ? ORDER BY started_at`).all(start, end);
+    const active = JSON.parse(this.setting('activeCharge', 'null'));
+    if (active && active.startedAt >= start && active.startedAt < end) rows.push({ id: null,
+      startedAt: active.startedAt, endedAt: active.lastAt, energyKwh: null,
+      startSoc: active.startSoc, endSoc: active.endSoc, type: active.type, ongoing: 1 });
+    return rows.map(row => ({ ...row, ongoing: Boolean(row.ongoing),
+      day: new Date(row.startedAt + 8 * 3600_000).toISOString().slice(0, 10) }));
   }
   detectTrip(sample) {
     // Source timestamps may remain frozen while the signal values change. Use the NAS

@@ -20,6 +20,7 @@ test('mobile page, login, CSRF and read-only API work without car credentials', 
     assert.match(html, /车况读取诊断/);
     assert.match(html, /id="diagSaved"/);
     assert.match(html, /id="calendarGrid"/);
+    assert.match(html, /蓝色闪电/);
     assert.match(html, /id="sevenDayChart"/);
     assert.match(html, /type="module"/);
     assert.equal((await fetch(base + '/mileage-view.js')).status, 200);
@@ -44,6 +45,9 @@ test('mobile page, login, CSRF and read-only API work without car credentials', 
     assert.equal(monthly.status, 200);
     assert.deepEqual((await monthly.json()).days, []);
     assert.equal((await fetch(base + '/api/daily-mileage?month=bad', { headers: { Cookie: cookie } })).status, 400);
+    const charges = await fetch(base + '/api/charge-events?month=2026-11', { headers: { Cookie: cookie } });
+    assert.deepEqual((await charges.json()).events, []);
+    assert.equal((await fetch(base + '/api/charge-events?month=bad', { headers: { Cookie: cookie } })).status, 400);
     assert.equal((await fetch(base + '/api/daily-mileage/refresh', { method: 'POST', headers: { Cookie: cookie } })).status, 403);
     assert.ok(!('old' in snapshot));
     assert.ok(!('gateway' in snapshot));

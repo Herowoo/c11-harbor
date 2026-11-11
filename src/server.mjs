@@ -11,6 +11,7 @@ import { readSessionFile } from './session-file.mjs';
 import { readAuthHealth, recordRenewal, recordPoll, resetAuthHealth } from './auth-health.mjs';
 import { readDiagnostics } from './read-diagnostics.mjs';
 import { parseDailyMileage } from './daily-mileage.mjs';
+import { PollCadence } from './poll-cadence.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const appVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
@@ -37,6 +38,7 @@ let addressCache = { coordinates: '', address: null, checkedAt: 0 };
 const allowControl = process.env.ALLOW_CONTROL === 'true';
 const requestedInterval = Number(process.env.POLL_MINUTES || 5);
 const intervalMinutes = Number.isFinite(requestedInterval) ? Math.max(3, Math.min(30, requestedInterval)) : 5;
+const pollCadence = new PollCadence(intervalMinutes);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function addressFor(position) {
   if (!position || !process.env.AMAP_WEB_KEY) return null;
@@ -98,16 +100,18 @@ async function refresh() {
     data.saveSession(client.s);
     const previous = data.latest();
     const incoming = normalize(raw);
+    pollCadence.observe(incoming);
     const saved = data.addSample(incoming);
     const now = Date.now();
     recordPoll(data, true, now, readDiagnostics(raw, incoming, previous, saved, now));
     lastError = null;
     return saved;
   } catch (error) {
+    pollCadence.fail();
     recordPoll(data, false);
     lastError = error instanceof ProtocolError ? error.message : '车况读取失败';
     return false;
-  } finally { busy = false; }
+  } finally { busy = false; if (process.env.NODE_ENV !== 'test') schedulePoll(); }
 }
 function connectedClient() {
   return new LeapClient(data.session(), fetch, {
@@ -323,11 +327,19 @@ async function refreshAfterCommand(client) {
   } catch { /* Poll result is still preserved; next scheduled refresh retries. */ }
 }
 let timer;
+function schedulePoll(delay = pollCadence.intervalMs) {
+  if (timer) clearTimeout(timer);
+  timer = setTimeout(async () => {
+    if (busy || commandBusy) { schedulePoll(); return; }
+    await refresh();
+    void syncDailyMileage();
+    data.prune();
+  }, delay);
+  timer.unref();
+}
 export function start() {
   server.listen(port, '0.0.0.0', () => console.log(`C11 Harbor listening on ${port}`));
-  timer = setInterval(() => { void refresh(); void syncDailyMileage(); data.prune(); }, intervalMinutes * 60_000);
-  timer.unref();
-  setTimeout(() => { void refresh(); void syncDailyMileage(); }, 1000).unref();
+  schedulePoll(1000);
   return server;
 }
 if (process.env.NODE_ENV !== 'test') start();

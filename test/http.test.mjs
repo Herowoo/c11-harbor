@@ -25,6 +25,7 @@ test('mobile page, login, CSRF and read-only API work without car credentials', 
     assert.match(html, /type="module"/);
     assert.equal((await fetch(base + '/mileage-view.js')).status, 200);
     assert.equal((await fetch(base + '/api/state')).status, 401);
+    assert.equal((await fetch(base + '/api/charge-stats/map?month=2026-11')).status, 401);
     const login = await fetch(base + '/api/login', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password: process.env.ADMIN_PASSWORD }) });
@@ -46,6 +47,9 @@ test('mobile page, login, CSRF and read-only API work without car credentials', 
     assert.deepEqual((await monthly.json()).days, []);
     assert.equal((await fetch(base + '/api/daily-mileage?month=bad', { headers: { Cookie: cookie } })).status, 400);
     const charges = await fetch(base + '/api/charge-events?month=2026-11', { headers: { Cookie: cookie } });
+    const stats = await fetch(base + '/api/charge-stats?month=2026-11', { headers: { Cookie: cookie } });
+    assert.equal(stats.status, 200);
+    assert.deepEqual((await stats.json()).points, []);
     assert.deepEqual((await charges.json()).events, []);
     assert.equal((await fetch(base + '/api/charge-events?month=bad', { headers: { Cookie: cookie } })).status, 400);
     assert.equal((await fetch(base + '/api/daily-mileage/refresh', { method: 'POST', headers: { Cookie: cookie } })).status, 403);

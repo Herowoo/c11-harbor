@@ -4,6 +4,7 @@ let csrf = null;
 let mileageMonth = chinaMonth();
 let mileageView = 'calendar';
 let mileageSelection = null;
+let chargeStatsMonth = null;
 const $ = id => document.getElementById(id);
 const date = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '--';
 const fmt = (value, unit = '') => value === null || value === undefined ? '--' : `${value}${unit}`;
@@ -93,6 +94,71 @@ async function loadMileage() {
   $('mileageSync').textContent = recent.error ? `同步需检查：${recent.error} · 上次成功 ${date(recent.lastSuccessAt)}`
     : recent.syncing ? '正在同步官方里程…' : `最近同步成功 ${date(recent.lastSuccessAt)}`;
   renderMileage(month.days, recent.days, charges.events);
+  await loadChargeStats(requestedMonth);
+}
+async function loadChargeStats(month) {
+  try {
+    const stats = await api(`/api/charge-stats?month=${encodeURIComponent(month)}`);
+    if (month !== mileageMonth) return;
+    if (chargeStatsMonth !== month || !stats.sites.length) {
+      $('chargeMap').hidden = true;
+      $('chargeMap').removeAttribute('src');
+    }
+    chargeStatsMonth = month;
+    $('chargeStatsMonth').textContent = month;
+    const { points, sites, factor } = stats;
+    $('chargeStatsSummary').textContent = points.length
+      ? `${points.length} 个充电区间 · kWh/100 km（估算）· 容量保留系数 ${factor}`
+      : '暂无可计算区间，需要两次相邻的完整充电记录和结束里程。';
+    const canvas = $('chargeTrend');
+    canvas.hidden = $('chargePoints').hidden = points.length === 0;
+    $('chargePointList').replaceChildren(...points.map(point => {
+      const li = document.createElement('li');
+      li.textContent = `${point.day} · ${point.km} km · ${point.rate} kWh/100 km`;
+      return li;
+    }));
+    if (points.length) drawChargeTrend(canvas, points);
+    $('chargeMapLoad').hidden = !sites.length || !stats.mapAvailable;
+    $('chargeMapInfo').textContent = !sites.length ? '本月暂无带定位的充电记录。' : !stats.mapAvailable
+      ? '配置高德 Web 服务 Key 后可加载地图。' : `加载时会向高德发送站点坐标。${sites.length > 10 ? '地图标出前 10 个站点。' : ''}`;
+    $('chargeSiteList').replaceChildren(...sites.map(site => {
+      const li = document.createElement('li');
+      li.textContent = `${site.coordinate} · ${site.count} 次 · ${site.energyKwh === null ? '电量缺失' : `已记录 ${site.measuredCount} 次，约 ${site.energyKwh} kWh`}`;
+      return li;
+    }));
+  } catch {
+    if (month !== mileageMonth) return;
+    $('chargeStatsSummary').textContent = '充电统计暂不可用。';
+    $('chargeTrend').hidden = $('chargePoints').hidden = $('chargeMapLoad').hidden = $('chargeMap').hidden = true;
+    $('chargeSiteList').replaceChildren();
+  }
+}
+function drawChargeTrend(canvas, points) {
+  const ctx = canvas.getContext('2d');
+  const { width, height } = canvas;
+  const left = 50, top = 20, right = width - 50, bottom = height - 38;
+  const max = Math.max(5, Math.ceil(Math.max(...points.map(p => p.rate)) / 5) * 5);
+  const chartPoints = points.map((point, i) => ({
+    x: points.length === 1 ? (left + right) / 2 : left + (right - left) * i / (points.length - 1),
+    y: bottom - (bottom - top) * point.rate / max
+  }));
+  ctx.clearRect(0, 0, width, height);
+  ctx.font = '17px system-ui';
+  ctx.fillStyle = '#b4dfff'; ctx.strokeStyle = '#45647c'; ctx.lineWidth = 1; ctx.textAlign = 'right';
+  for (const step of [0, 0.5, 1]) {
+    const y = bottom - (bottom - top) * step;
+    ctx.fillText(String(max * step), left - 8, y + 5);
+    ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+  }
+  ctx.strokeStyle = '#66baff'; ctx.lineWidth = 3;
+  ctx.beginPath();
+  chartPoints.forEach(({ x, y }, i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+  ctx.stroke();
+  ctx.fillStyle = '#66baff';
+  for (const { x, y } of chartPoints) { ctx.beginPath(); ctx.arc(x, y, 5, 0, 2 * Math.PI); ctx.fill(); }
+  ctx.textAlign = 'center';
+  ctx.fillText(points[0].day.slice(5), chartPoints[0].x, height - 10);
+  if (points.length > 1) ctx.fillText(points.at(-1).day.slice(5), chartPoints.at(-1).x, height - 10);
 }
 async function load() {
   try {
@@ -217,6 +283,15 @@ $('calendarTab').addEventListener('click', () => { mileageView = 'calendar'; voi
 $('chartTab').addEventListener('click', () => { mileageView = 'chart'; void loadMileage(); });
 $('monthPrev').addEventListener('click', () => { mileageMonth = shiftMonth(mileageMonth, -1); mileageSelection = null; void loadMileage(); });
 $('monthNext').addEventListener('click', () => { if (mileageMonth >= chinaMonth()) return; mileageMonth = shiftMonth(mileageMonth, 1); mileageSelection = null; void loadMileage(); });
+$('chargeMapLoad').addEventListener('click', () => {
+  const map = $('chargeMap');
+  map.hidden = false;
+  map.src = `/api/charge-stats/map?month=${encodeURIComponent(chargeStatsMonth)}`;
+});
+$('chargeMap').addEventListener('error', () => {
+  $('chargeMap').hidden = true;
+  $('chargeMapInfo').textContent = '高德地图加载失败。';
+});
 $('disconnect').addEventListener('click', async () => { if (!confirm('断开车辆接入？历史日志会保留。')) return;
   try { await api('/api/vehicle/disconnect', 'POST'); await load(); } catch (e) { message('setupMessage', e.message); } });
 $('logout').addEventListener('click', async () => { try { await api('/api/logout', 'POST'); } finally { csrf = null; await load(); } });

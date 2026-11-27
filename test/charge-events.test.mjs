@@ -3,7 +3,36 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../src/store.mjs';
+import { Store, normalize } from '../src/store.mjs';
+
+test('stored charging observations feed statistics for the same vehicle after restart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harbor-charge-stats-'));
+  const store = new Store(dir);
+  let reopened;
+  try {
+    function record(day, mileage, soc) {
+      const time = Date.parse(`2026-11-${day}T02:00:00Z`);
+      const signals = { totalMileage: mileage, soc, latitude: 20, longitude: 110,
+        batteryVoltage: 400, batteryCurrent: -30 };
+      for (const [offset, state] of [[0, 1], [5, 1], [10, 2]]) {
+        const at = time + offset * 60_000;
+        store.addSample(normalize({ ...signals, sts: at, chargeState: state }, at), 'test-vin-a');
+      }
+    }
+    record('01', 1000, 100); record('03', 1100, 90);
+    reopened = new Store(dir);
+    const stats = reopened.chargeStatsMonth('2026-11', 'test-vin-a', 0.94);
+    assert.equal(stats.points[0].rate, 7.6);
+    assert.equal(stats.sites[0].count, 2);
+    assert.deepEqual(reopened.chargeStatsMonth('2026-11', 'test-vin-b', 0.94).points, []);
+    assert.deepEqual(reopened.chargeStatsMonth('2026-11', undefined, 0.94).sites, []);
+    assert.equal(reopened.chargeEventsMonth('2026-11').length, 2);
+  } finally {
+    reopened?.db.close();
+    store.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('charge event is persisted; continuous observed power yields only an estimated kWh', () => {
   const dir = mkdtempSync(join(tmpdir(), 'harbor-charge-'));

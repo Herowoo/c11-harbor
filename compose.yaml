@@ -11,6 +11,7 @@ services:
       AMAP_WEB_KEY: ${AMAP_WEB_KEY:-}
       PAIR_BASE_URL: ${PAIR_BASE_URL:-}
       POLL_MINUTES: ${POLL_MINUTES:-5}
+      BATTERY_CAPACITY_FACTOR: ${BATTERY_CAPACITY_FACTOR:-0.94}
       TZ: Asia/Shanghai
       DATA_DIR: /data
     volumes:

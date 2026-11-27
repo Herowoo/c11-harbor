@@ -12,9 +12,11 @@ import { readAuthHealth, recordRenewal, recordPoll, resetAuthHealth } from './au
 import { readDiagnostics } from './read-diagnostics.mjs';
 import { parseDailyMileage } from './daily-mileage.mjs';
 import { PollCadence } from './poll-cadence.mjs';
+import { capacityFactor } from './charge-stats.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const appVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
+const batteryCapacityFactor = capacityFactor(process.env.BATTERY_CAPACITY_FACTOR);
 const port = Number(process.env.PORT || 8080);
 const adminPassword = process.env.ADMIN_PASSWORD || '';
 if (adminPassword.length < 12 || adminPassword.includes('CHANGE_ME')) throw new Error('Set a unique ADMIN_PASSWORD of at least 12 characters');
@@ -101,7 +103,7 @@ async function refresh() {
     const previous = data.latest();
     const incoming = normalize(raw);
     pollCadence.observe(incoming);
-    const saved = data.addSample(incoming);
+    const saved = data.addSample(incoming, client.s.vin);
     const now = Date.now();
     recordPoll(data, true, now, readDiagnostics(raw, incoming, previous, saved, now));
     lastError = null;
@@ -213,6 +215,28 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { address: await addressFor(current?.position), sourceTime: current?.sourceTime || null });
       }
       if (path === '/api/trips' && req.method === 'GET') return json(res, 200, { trips: data.trips(), days: data.days() });
+      if (['/api/charge-stats', '/api/charge-stats/map'].includes(path) && req.method === 'GET') {
+        const month = requestUrl.searchParams.get('month');
+        if (!month || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(month)) throw new ProtocolError('月份格式应为 YYYY-MM（2000–2099）');
+        const stats = data.chargeStatsMonth(month, data.session()?.vin, batteryCapacityFactor);
+        const key = process.env.AMAP_WEB_KEY;
+        if (path === '/api/charge-stats') return json(res, 200, { ...stats, mapAvailable: Boolean(key) });
+        if (!key || !stats.sites.length) return json(res, 404, { error: '没有可绘制的站点或未配置高德 Key' });
+        const url = new URL('https://restapi.amap.com/v3/staticmap');
+        const markers = stats.sites.slice(0, 10).map((site, i) => `mid,0x2581CA,${i + 1 === 10 ? 'A' : i + 1}:${site.coordinate}`).join('|');
+        url.search = new URLSearchParams({ key, markers, size: '750*440' }).toString();
+        try {
+          const image = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000) });
+          const type = image.headers.get('Content-Type')?.split(';')[0];
+          if (!image.ok || !['image/png', 'image/jpeg'].includes(type)) throw new Error();
+          res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          res.end(Buffer.from(await image.arrayBuffer()));
+        } catch {
+          if (res.headersSent) res.end();
+          else json(res, 502, { error: '高德地图暂不可用' });
+        }
+        return;
+      }
       if (path === '/api/charge-events' && req.method === 'GET') {
         const month = requestUrl.searchParams.get('month');
         if (!month || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(month)) throw new ProtocolError('月份格式应为 YYYY-MM（2000–2099）');
@@ -323,7 +347,7 @@ const server = http.createServer(async (req, res) => {
 });
 async function refreshAfterCommand(client) {
   try {
-    const raw = await client.status(); data.saveSession(client.s); data.addSample(normalize(raw));
+    const raw = await client.status(); data.saveSession(client.s); data.addSample(normalize(raw), client.s.vin);
   } catch { /* Poll result is still preserved; next scheduled refresh retries. */ }
 }
 let timer;

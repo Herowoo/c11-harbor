@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+import { randomBytes, createCipheriv, createDecipheriv, createHmac } from 'node:crypto';
+import { chargeStats } from './charge-stats.mjs';
 import { comfortTelemetry } from './telemetry.mjs';
 
 const safeNumber = value => {
@@ -88,6 +89,11 @@ export class Store {
     for (const [name, type] of [['interior_temp', 'REAL'], ['tires_json', 'TEXT'], ['charging_json', 'TEXT']]) {
       if (!columns.has(name)) this.db.exec(`ALTER TABLE samples ADD COLUMN ${name} ${type}`);
     }
+    const chargeColumns = new Set(this.db.prepare('PRAGMA table_info(charge_events)').all().map(column => column.name));
+    for (const [name, type] of [['vehicle_key', 'TEXT'], ['end_mileage', 'REAL'], ['latitude', 'REAL'], ['longitude', 'REAL'], ['confirmed', 'INTEGER']]) {
+      if (!chargeColumns.has(name)) this.db.exec(`ALTER TABLE charge_events ADD COLUMN ${name} ${type}`);
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS ix_charge_stats ON charge_events(vehicle_key, ended_at)');
     this.directory = directory;
   }
   setting(key, fallback = null) { return this.db.prepare('SELECT value FROM config WHERE key=?').get(key)?.value ?? fallback; }
@@ -129,12 +135,12 @@ export class Store {
       tires: row.tires_json ? JSON.parse(row.tires_json) : [],
       charging };
   }
-  addSample(sample) {
+  addSample(sample, vin) {
     const last = this.latest(Date.now(), false);
     if (last && sample.sourceTime === last.sourceTime) {
       this.set('latestSnapshot', JSON.stringify(sample));
       this.detectTrip(sample);
-      this.detectCharge(sample);
+      this.detectCharge(sample, vin);
       return false;
     }
     if (last && sample.sourceTime < last.sourceTime) return false;
@@ -146,14 +152,22 @@ export class Store {
       sample.interiorTemperature ?? null, JSON.stringify(sample.tires ?? []), JSON.stringify(sample.charging ?? null));
     this.db.prepare('DELETE FROM config WHERE key=?').run('latestSnapshot');
     this.detectTrip(sample);
-    this.detectCharge(sample);
+    this.detectCharge(sample, vin);
     return true;
   }
-  detectCharge(sample) {
+  chargeVehicleKey(vin) {
+    return vin ? createHmac('sha256', this.key).update(vin).digest('hex') : null;
+  }
+  detectCharge(sample, vin) {
     // Charge records are observations, not a vehicle-provided charging history.
     if (sample.stale || ![0, 1, 2, 3, 4, 6].includes(sample.charging?.state)) return;
     const at = sample.sourceTime;
     let active = JSON.parse(this.setting('activeCharge', 'null'));
+    const vehicleKey = this.chargeVehicleKey(vin);
+    if (active?.vehicleKey && active.vehicleKey !== vehicleKey) {
+      this.saveChargeEvent(active, true);
+      active = null;
+    }
     if (active && at <= active.lastAt) return;
     const charging = sample.charging.state === 1;
     if (active && at - active.lastAt > 15 * 60_000) {
@@ -163,7 +177,8 @@ export class Store {
     if (!active && charging) {
       active = { startedAt: at, lastAt: at, startSoc: sample.soc, endSoc: sample.soc,
         type: sample.charging.type, lastPower: sample.charging.powerKw, energy: 0,
-        coveredMs: 0, missingPower: sample.charging.powerKw === null };
+        coveredMs: 0, missingPower: sample.charging.powerKw === null, vehicleKey,
+        position: sample.position, endMileage: sample.mileage };
     } else if (active && charging) {
       const delta = at - active.lastAt;
       if (active.lastPower !== null && sample.charging.powerKw !== null) {
@@ -173,20 +188,37 @@ export class Store {
       active.lastAt = at;
       active.lastPower = sample.charging.powerKw;
       active.endSoc = sample.soc;
+      active.endMileage = sample.mileage;
+      active.position ||= sample.position;
       active.type ||= sample.charging.type;
     } else if (active && [0, 2].includes(sample.charging.state)) {
       active.endSoc = sample.soc;
+      active.endMileage = sample.mileage;
       this.saveChargeEvent(active, false);
       active = null;
     }
     this.set('activeCharge', JSON.stringify(active));
   }
   saveChargeEvent(active, incomplete) {
-    this.db.prepare(`INSERT INTO charge_events(started_at,ended_at,energy_kwh,energy_complete,start_soc,end_soc,charge_type,ongoing)
-      VALUES(?,?,?,?,?,?,?,0)`).run(active.startedAt, active.lastAt,
+    this.db.prepare(`INSERT INTO charge_events(started_at,ended_at,energy_kwh,energy_complete,start_soc,end_soc,charge_type,ongoing,
+      vehicle_key,end_mileage,latitude,longitude,confirmed)
+      VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?)`).run(active.startedAt, active.lastAt,
       !incomplete && !active.missingPower && active.coveredMs > 0 ? Math.round(active.energy * 10) / 10 : null,
       Number(!incomplete && !active.missingPower && active.coveredMs > 0),
-      active.startSoc, active.endSoc, active.type);
+      active.startSoc, active.endSoc, active.type, active.vehicleKey ?? null, active.endMileage ?? null,
+      active.position?.latitude ?? null, active.position?.longitude ?? null, Number(!incomplete));
+  }
+  chargeStatsMonth(month, vin, factor) {
+    const vehicleKey = this.chargeVehicleKey(vin);
+    if (!vehicleKey) return chargeStats([], month, factor);
+    const start = Date.parse(`${month}-01T00:00:00+08:00`);
+    const end = Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)), 1) - 8 * 3600_000;
+    const fields = 'ended_at AS endedAt, energy_kwh AS energyKwh, end_soc AS endSoc, end_mileage AS endMileage, latitude, longitude, confirmed';
+    const prior = this.db.prepare(`SELECT ${fields} FROM charge_events WHERE vehicle_key=? AND ended_at<? ORDER BY ended_at DESC,id DESC LIMIT 1`).get(vehicleKey, start);
+    const rows = this.db.prepare(`SELECT ${fields} FROM charge_events WHERE vehicle_key=? AND ended_at>=? AND ended_at<? ORDER BY ended_at,id`).all(vehicleKey, start, end);
+    if (prior) rows.unshift(prior);
+    return chargeStats(rows.map(row => ({ ...row,
+      day: new Date(row.endedAt + 8 * 3600_000).toISOString().slice(0, 10) })), month, factor);
   }
   chargeEventsMonth(month) {
     const start = Date.parse(`${month}-01T00:00:00+08:00`);
